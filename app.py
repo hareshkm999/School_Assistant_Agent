@@ -1018,6 +1018,8 @@ def show_puter_answer(prompt: str, response_key: str, flashcards: bool = False, 
             padding: 0 2px;
           }}
           #status {{ color: #b8c0cd; font-weight: 600; }}
+          #sign-in-button {{ background: #1d2430; border: 1px solid #87909e; border-radius: 6px; color: #f7f9fc; cursor: pointer; font-size: 0.95rem; margin-top: 0.75rem; padding: 0.55rem 0.8rem; }}
+          #sign-in-button:disabled {{ cursor: wait; opacity: 0.65; }}
           #answer {{ color: #f7f9fc; font-size: 1rem; max-height: 540px; overflow-y: auto; padding-right: 10px; }}
           #answer p {{ color: #f7f9fc; margin: 0 0 0.8rem; }}
           #answer strong {{ color: #ffffff; }}
@@ -1055,6 +1057,7 @@ def show_puter_answer(prompt: str, response_key: str, flashcards: bool = False, 
           #answer .quiz-next {{ background: #28a745; }}
         </style>
         <div id="status">Sia is connecting and preparing your answer…</div>
+        <button id="sign-in-button" type="button" hidden>Sign in to Puter and retry</button>
         <div id="answer"></div>
         <script>
           const STARTUP_WATCHDOG_MS = 15000;
@@ -1094,10 +1097,11 @@ def show_puter_answer(prompt: str, response_key: str, flashcards: bool = False, 
 
           const answerObserver = new ResizeObserver(resizeFrame);
           answerObserver.observe(document.getElementById('answer'));
+          const signInButton = document.getElementById('sign-in-button');
           const startupWatchdog = window.setTimeout(() => {{
             const status = document.getElementById('status');
             if (status && status.textContent.includes('connecting')) {{
-              status.textContent = 'Puter did not load in this browser. Please allow the Puter script, sign in, then refresh and ask again.';
+              status.textContent = 'Puter is taking too long to load. Check your connection or browser content blockers, then refresh and ask again.';
               resizeFrame();
             }}
           }}, STARTUP_WATCHDOG_MS);
@@ -1125,7 +1129,7 @@ def show_puter_answer(prompt: str, response_key: str, flashcards: bool = False, 
 
           function chatWithTimeout(puter, prompt, timeoutMs = 45000) {{
             return Promise.race([
-              puter.ai.chat(prompt),
+              puter.ai.chat(prompt, {{ model: 'gpt-5.4-nano' }}),
               new Promise((_, reject) => window.setTimeout(
                 () => reject(new Error('The answer request timed out')), timeoutMs
               )),
@@ -1377,31 +1381,98 @@ def show_puter_answer(prompt: str, response_key: str, flashcards: bool = False, 
             return output.join('');
           }}
 
+          const status = document.getElementById('status');
+          const answer = document.getElementById('answer');
+
+          function displayAnswer(answerText) {{
+            window.localStorage.setItem({safe_key}, answerText);
+            window.clearTimeout(startupWatchdog);
+            status.remove();
+            answer.innerHTML = {quiz_mode} ? renderQuizDeck(answerText) : {flashcard_mode} ? renderFlashcardDeck(answerText) : renderMarkdown(answerText);
+            resizeFrame();
+          }}
+
+          function errorMessage(error) {{
+            if (error && typeof error === 'object') {{
+              const code = [error.code, error.status, typeof error.error === 'number' ? error.error : undefined].find(
+                (value) => typeof value === 'string' || typeof value === 'number'
+              );
+              const message = [error.msg, error.message].find(
+                (value) => typeof value === 'string' && value.trim()
+              ) || (typeof error.error === 'string' ? error.error : undefined);
+              const detail = [code, message].filter((value, index, values) => value !== undefined && values.indexOf(value) === index).join(': ');
+              if (detail) return detail.slice(0, 240);
+            }}
+            return String(error).slice(0, 240);
+          }}
+
+          function signInWithTimeout(puter, timeoutMs = 120000) {{
+            let timeoutId;
+            return Promise.race([
+              puter.auth.signIn(),
+              new Promise((_, reject) => {{
+                timeoutId = window.setTimeout(
+                  () => reject(new Error('Puter sign-in did not return to Sia within two minutes. Finish sign-in in the Puter window, then return to Sia.')),
+                  timeoutMs
+                );
+              }}),
+            ]).finally(() => window.clearTimeout(timeoutId));
+          }}
+
           (async () => {{
-            const status = document.getElementById('status');
-            const answer = document.getElementById('answer');
+            let puter;
             try {{
               const cachedAnswer = window.localStorage.getItem({safe_key});
               if (cachedAnswer) {{
-                window.clearTimeout(startupWatchdog);
-                status.remove();
-                answer.innerHTML = {quiz_mode} ? renderQuizDeck(cachedAnswer) : {flashcard_mode} ? renderFlashcardDeck(cachedAnswer) : renderMarkdown(cachedAnswer);
-                resizeFrame();
+                displayAnswer(cachedAnswer);
                 return;
               }}
-              const puter = await waitForPuter();
+              puter = await waitForPuter();
               const reply = await chatWithTimeout(puter, {safe_prompt});
               const answerText = reply.message?.content ?? String(reply);
-              window.localStorage.setItem({safe_key}, answerText);
-              window.clearTimeout(startupWatchdog);
-              status.remove();
-              answer.innerHTML = {quiz_mode} ? renderQuizDeck(answerText) : {flashcard_mode} ? renderFlashcardDeck(answerText) : renderMarkdown(answerText);
-              resizeFrame();
+              displayAnswer(answerText);
             }} catch (error) {{
               window.clearTimeout(startupWatchdog);
-              status.textContent = 'The answer request did not finish. Please sign in to Puter if prompted, refresh the page, and ask again.';
-              resizeFrame();
               console.error(error);
+              if (!puter) {{
+                status.textContent = `Puter did not load: ${{errorMessage(error)}}. Check your connection or browser content blockers, then refresh and ask again.`;
+              }} else if (puter.auth && typeof puter.auth.signIn === 'function') {{
+                status.textContent = `Puter request failed: ${{errorMessage(error)}}. Sign in or retry below.`;
+                signInButton.hidden = false;
+                signInButton.addEventListener('click', async () => {{
+                  signInButton.disabled = true;
+                  status.textContent = 'Checking Puter sign-in…';
+                  resizeFrame();
+                  try {{
+                    const auth = puter.auth;
+                    let signInResult;
+                    if (typeof auth.isSignedIn !== 'function' || !auth.isSignedIn()) {{
+                      status.textContent = 'Signing in to Puter…';
+                      resizeFrame();
+                      signInResult = await signInWithTimeout(puter);
+                    }}
+                    if (signInResult && signInResult.success === false) {{
+                      throw signInResult;
+                    }}
+                    if (typeof auth.isSignedIn === 'function' && !auth.isSignedIn()) {{
+                      throw new Error('Puter sign-in finished, but this Sia page is not authenticated. Refresh Sia and try again.');
+                    }}
+                    status.textContent = 'Signed in. Retrying your question…';
+                    resizeFrame();
+                    const reply = await chatWithTimeout(puter, {safe_prompt});
+                    const answerText = reply.message?.content ?? String(reply);
+                    displayAnswer(answerText);
+                  }} catch (signInError) {{
+                    console.error(signInError);
+                    status.textContent = `Puter sign-in or retry failed: ${{errorMessage(signInError)}}`;
+                    signInButton.disabled = false;
+                    resizeFrame();
+                  }}
+                }});
+              }} else {{
+                status.textContent = 'Puter could not finish this request, and sign-in is unavailable in the loaded Puter script. Refresh and try again.';
+              }}
+              resizeFrame();
             }}
           }})();
         </script>
@@ -2151,7 +2222,7 @@ with st.sidebar:
         st.success("All saved marks records were cleared.")
         st.rerun()
     st.metric("Saved marks records", saved_marks_count)
-    st.caption("Sia may ask you to sign in in the answer panel before generating an answer.")
+    st.caption("If Puter requires sign-in, choose Sign in to Puter in the answer panel; Sia will retry your question after sign-in.")
 
 # Keep the five most recent questions and answers visible in this browser session.
 for turn in st.session_state.chat_history[-5:]:
