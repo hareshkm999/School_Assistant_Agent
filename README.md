@@ -36,7 +36,7 @@ The local vector library is stored in `school_rag_db/`. Use **Clear document lib
 
 ## Privacy notes
 
-The document library and search embeddings remain local. To generate each response, the selected source passages and your question are sent from the browser to Puter AI. Apply your school’s access-control and data-retention policies, obtain appropriate authorization, and do not upload documents from people who have not authorized their use.
+The document library and search embeddings remain local. To generate each response, the selected source passages and your question are sent from the browser to Puter AI. During a conversation, the last two completed question-and-answer exchanges are kept in browser session storage and included as context in subsequent regular-answer requests. **Start new conversation** begins a fresh context. Attached-file summaries and marks analysis are not added to this conversation context. Apply your school’s access-control and data-retention policies, obtain appropriate authorization, and do not upload documents from people who have not authorized their use.
 
 ## Streamlit Community Cloud
 
