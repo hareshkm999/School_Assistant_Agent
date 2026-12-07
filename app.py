@@ -724,8 +724,7 @@ def retrieve(question: str, count: int = 6) -> list[dict]:
         return []
     lowered = question.lower()
     flashcard_query = "flashcard" in lowered or "flash card" in lowered
-    quoted_topics = re.findall(r"""["']([^"']{4,})["']""", question)
-    requested_topic = quoted_topics[0].strip() if quoted_topics else ""
+    requested_topic = requested_study_topic(question)
     chapter_query = any(
         term in lowered
         for term in (
@@ -789,7 +788,12 @@ def retrieve(question: str, count: int = 6) -> list[dict]:
             return [item[1] for item in chapter_candidates[: max(count, 14)]]
 
     retrieval_question = question
-    if flashcard_query and requested_topic:
+    study_topic = requested_study_topic(question)
+    if study_topic and (flashcard_query or is_quiz_request(question)):
+        retrieval_question = study_topic
+        if flashcard_query:
+            retrieval_question += " key concepts definitions processes examples important facts textbook lesson"
+    elif flashcard_query and requested_topic:
         retrieval_question = (
             f"{requested_topic} key concepts definitions processes examples "
             "important facts textbook lesson"
@@ -823,6 +827,12 @@ def retrieve(question: str, count: int = 6) -> list[dict]:
                 score -= 0.5
             if "contents" in doc.lower() and topic_overlap < 2:
                 score -= 0.8
+        if is_quiz_request(question) and study_topic:
+            topic_terms = set(re.findall(r"[a-z0-9]{3,}", study_topic.lower()))
+            topic_overlap = len(topic_terms & document_terms)
+            score += topic_overlap * 0.35
+            if topic_overlap == 0:
+                score -= 0.5
         if any(term in lowered for term in ("chapter list", "chapter names", "table of contents", "contents")):
             if "contents" in doc.lower() or "chapter" in doc.lower():
                 score += 0.2
@@ -843,6 +853,30 @@ def is_short_follow_up(question: str) -> bool:
     return len(normalized.split()) <= 8 and normalized.startswith(follow_up_starts)
 
 
+def filter_relevant_sources(
+    sources: list[dict],
+    *,
+    study_request: bool = False,
+    topic: str = "",
+) -> list[dict]:
+    """Keep only sufficiently close passages, filtering every passage for study decks."""
+    if study_request:
+        topic_terms = set(re.findall(r"[a-z0-9]{3,}", topic.lower()))
+        topic_terms.difference_update(
+            {"about", "basics", "chapter", "language", "programming", "questions", "quiz", "test", "topic"}
+        )
+        return [
+            source
+            for source in sources
+            if source["distance"] <= 0.65
+            and (
+                not topic_terms
+                or topic_terms & set(re.findall(r"[a-z0-9]{3,}", source["text"].lower()))
+            )
+        ]
+    return sources if sources and sources[0]["distance"] <= 0.65 else []
+
+
 def is_flashcard_request(question: str) -> bool:
     normalized = question.lower()
     return "flashcard" in normalized or "flash card" in normalized
@@ -861,6 +895,23 @@ def is_quiz_request(question: str) -> bool:
         "assessment",
     )
     return any(keyword in normalized for keyword in quiz_keywords)
+
+
+def requested_study_topic(question: str) -> str:
+    """Extract an explicitly named topic from a quiz or flashcard request."""
+    quoted_topics = re.findall(r"""["']([^"']{2,})["']""", question)
+    if quoted_topics:
+        return quoted_topics[0].strip()
+    match = re.search(
+        r"\b(?:quiz|test|flash\s*cards?|practice questions)\b"
+        r"(?:\s+me)?\s+(?:on|about|for|from|in)\s+(.+)",
+        question,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    topic = re.sub(r"\s+(?:please|for me)$", "", match.group(1).strip(), flags=re.IGNORECASE)
+    return topic.strip(" \t\r\n?.!,;:")
 
 
 def build_flashcard_prompt(question: str, sources: list[dict]) -> str:
@@ -889,11 +940,10 @@ Supplied textbook passages:
 
 def build_quiz_prompt(question: str, sources: list[dict]) -> str:
     context = "\n\n".join(f"[{i + 1}] {item['text']}" for i, item in enumerate(sources))
-    quoted_topics = re.findall(r"""[\"']([^\"']{4,})[\"']""", question)
-    requested_topic = quoted_topics[0] if quoted_topics else "the requested lesson"
+    requested_topic = requested_study_topic(question) or "the requested lesson"
     return f"""You are Sia, the Academic AI Assistant for Brigade Public School, Attapur.
 
-Create a short multiple-choice quiz specifically for the lesson or chapter \"{requested_topic}\" using only the supplied
+Create a short multiple-choice quiz specifically about \"{requested_topic}\" using only the supplied
 textbook passages. Return ONLY valid JSON with this shape:
 {{"questions":[{{"question":"short question","options":["A option","B option","C option","D option"],"answer":"B","explanation":"one sentence reason"}}]}}
 
@@ -902,7 +952,7 @@ and explanations that are brief and grounded in the passage. Questions must test
 Do not ask how many chapters are in the book, what the chapter number is, what the textbook is called, or whether the chapter exists.
 Every answer must be directly supported by the supplied passages; if a detail is not present, do not create a question about it.
 Keep questions clear, age-appropriate, and easy to answer from the passages. Do not use markdown, code fences, citations, or extra text outside the JSON.
-Never invent information.
+Never invent information or switch to another subject, chapter, or topic.
 
 User request: {question}
 
@@ -911,9 +961,27 @@ Supplied textbook passages:
 """
 
 
+def build_external_quiz_prompt(question: str) -> str:
+    """Generate a general-knowledge quiz when local passages do not match the requested topic."""
+    requested_topic = requested_study_topic(question) or "the topic in the user's request"
+    return f"""You are Sia, the Academic AI Assistant for Brigade Public School, Attapur.
+
+The local school-document search did not find passages about the requested topic. Create a general-knowledge
+multiple-choice quiz specifically about \"{requested_topic}\". Do not use or invent school-specific information.
+Return ONLY valid JSON with this shape:
+{{"questions":[{{"question":"short question","options":["A option","B option","C option","D option"],"answer":"B","explanation":"one sentence reason"}}]}}
+
+Create 5 questions unless the user asks for a different number. Each question must have exactly four options and
+one correct answer. Keep every question on the requested topic, use accurate age-appropriate general knowledge,
+and do not include unrelated material. Do not use markdown, code fences, citations, or text outside the JSON.
+
+User request: {question}
+"""
+
+
 def build_answer_prompt(question: str, sources: list[dict]) -> str:
     context = "\n\n".join(f"[{i + 1}] {item['text']}" for i, item in enumerate(sources))
-    history = st.session_state.get("chat_history", [])[-3:]
+    history = st.session_state.get("chat_history", [])[-3:] if is_short_follow_up(question) else []
     history_items = []
     for turn in history:
         item = f"Earlier user question: {turn['question']}"
@@ -1009,6 +1077,7 @@ def show_puter_answer(
     conversation_id: str | None = None,
     question: str | None = None,
     history_order: int = 0,
+    include_recent_context: bool = True,
 ) -> None:
     """Render a Puter.ai request in the visitor's browser.
 
@@ -1025,6 +1094,7 @@ def show_puter_answer(
     safe_question = json.dumps(question or "").replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     safe_response_id = json.dumps(response_key)
     safe_history_order = json.dumps(history_order)
+    safe_include_recent_context = json.dumps(include_recent_context)
     flashcard_mode = json.dumps(flashcards)
     quiz_mode = json.dumps(quiz)
     components.html(
@@ -1083,6 +1153,14 @@ def show_puter_answer(
           #answer .quiz-controls button {{ border: none; border-radius: 6px; color: #ffffff; cursor: pointer; font-size: 0.9rem; padding: 0.5rem 0.9rem; }}
           #answer .quiz-prev {{ background: #495567; }}
           #answer .quiz-next {{ background: #28a745; }}
+          #answer .quiz-complete {{ text-align: center; }}
+          #answer .quiz-complete p {{ font-size: 1.05rem; }}
+          #answer .quiz-result-actions {{ display: flex; flex-wrap: wrap; gap: 0.7rem; justify-content: center; margin-top: 1rem; }}
+          #answer .quiz-result-actions button {{ border: 0; border-radius: 6px; color: #ffffff; cursor: pointer; font-size: 0.95rem; padding: 0.6rem 0.9rem; }}
+          #answer .quiz-new {{ background: #16803c; }}
+          #answer .quiz-exit {{ background: #495567; }}
+          #answer .quiz-result-actions button:disabled {{ cursor: wait; opacity: 0.65; }}
+          #answer .quiz-previous-score {{ background: #142238; border-left: 3px solid #60a5fa; border-radius: 0 6px 6px 0; color: #dbeafe; margin: 0.3rem 0 0.8rem; padding: 0.55rem 0.8rem; }}
         </style>
         <div id="status">Sia is connecting and preparing your answer…</div>
         <button id="sign-in-button" type="button" hidden>Sign in to Puter and retry</button>
@@ -1091,10 +1169,13 @@ def show_puter_answer(
           const STARTUP_WATCHDOG_MS = 15000;
           const MIN_FRAME_HEIGHT = 120;
           const MAX_FRAME_HEIGHT = 540;
+          const QUIZ_PROMPT = {safe_prompt};
+          const ANSWER_STORAGE_KEY = {safe_key};
           const HISTORY_KEY = {safe_history_key};
           const CURRENT_QUESTION = {safe_question};
           const CURRENT_RESPONSE_ID = {safe_response_id};
           const CURRENT_HISTORY_ORDER = {safe_history_order};
+          const INCLUDE_RECENT_CONTEXT = {safe_include_recent_context};
 
           function resizeFrame() {{
             const status = document.getElementById('status');
@@ -1105,23 +1186,6 @@ def show_puter_answer(
               isStreamlitMessage: true,
               type: 'streamlit:setFrameHeight',
               height: height,
-            }};
-            window.parent.postMessage(message, '*');
-            if (window.top !== window.parent) window.top.postMessage(message, '*');
-          }}
-
-          function removeGameFrame() {{
-            const frame = window.frameElement;
-            if (frame) {{
-              frame.style.display = 'none';
-              frame.setAttribute('aria-hidden', 'true');
-            }}
-            answerObserver.disconnect();
-            document.body.replaceChildren();
-            const message = {{
-              isStreamlitMessage: true,
-              type: 'streamlit:setFrameHeight',
-              height: 0,
             }};
             window.parent.postMessage(message, '*');
             if (window.top !== window.parent) window.top.postMessage(message, '*');
@@ -1256,7 +1320,56 @@ def show_puter_answer(
               const container = document.getElementById('quiz-deck');
               if (!container) return;
               if (finished) {{
-                removeGameFrame();
+                const score = getScore();
+                const scoreText = `${{score}} / ${{validQuestions.length}} (${{Math.round(score / validQuestions.length * 100)}}%)`;
+                container.innerHTML = `
+                  <div class="quiz-box quiz-complete">
+                    <h3>Quiz complete</h3>
+                    <p>Your score: <strong>${{scoreText}}</strong></p>
+                    <p class="quiz-completion-message" aria-live="polite">Would you like to try a new quiz or exit?</p>
+                    <div class="quiz-result-actions">
+                      <button class="quiz-new" id="quiz-new" type="button">Start a new quiz</button>
+                      <button class="quiz-exit" id="quiz-exit" type="button">Exit</button>
+                    </div>
+                  </div>
+                `;
+                const newQuizButton = document.getElementById('quiz-new');
+                const exitButton = document.getElementById('quiz-exit');
+                newQuizButton.addEventListener('click', async () => {{
+                  newQuizButton.disabled = true;
+                  exitButton.disabled = true;
+                  newQuizButton.textContent = 'Creating a new quiz…';
+                  const previousQuestions = validQuestions.map((question) => question.question);
+                  const newQuizPrompt = `${{QUIZ_PROMPT}}\\n\\nGenerate a completely new quiz on the same requested topic. Do not repeat these questions: ${{JSON.stringify(previousQuestions)}}`;
+                  try {{
+                    const puter = await waitForPuter();
+                    const reply = await chatWithTimeout(puter, newQuizPrompt);
+                    const answerText = reply.message?.content ?? String(reply);
+                    const quizMarkup = renderQuizDeck(answerText);
+                    if (!quizMarkup) throw new Error('Puter returned an invalid quiz. Please try again.');
+                    window.localStorage.setItem(ANSWER_STORAGE_KEY, answerText);
+                    saveConversationExchange(answerText);
+                    answer.innerHTML = `<div class="quiz-previous-score">Previous quiz score: <strong>${{scoreText}}</strong></div>${{quizMarkup}}`;
+                    resizeFrame();
+                  }} catch (error) {{
+                    const message = container.querySelector('.quiz-completion-message');
+                    if (message) message.textContent = `Could not start a new quiz: ${{errorMessage(error)}}`;
+                    newQuizButton.disabled = false;
+                    exitButton.disabled = false;
+                    newQuizButton.textContent = 'Try a new quiz again';
+                    resizeFrame();
+                  }}
+                }});
+                exitButton.addEventListener('click', () => {{
+                  container.innerHTML = `
+                    <div class="quiz-box quiz-complete">
+                      <h3>Quiz exited</h3>
+                      <p>Your previous score: <strong>${{scoreText}}</strong></p>
+                    </div>
+                  `;
+                  resizeFrame();
+                }});
+                resizeFrame();
                 return;
               }}
               const quizQuestion = validQuestions[index];
@@ -1519,6 +1632,7 @@ def show_puter_answer(
           }}
 
           function promptWithConversation(prompt) {{
+            if (!INCLUDE_RECENT_CONTEXT) return prompt;
             const exchanges = getRecentExchanges();
             if (!exchanges.length) return prompt;
             const recentConversation = exchanges.map((item, index) =>
@@ -2220,6 +2334,7 @@ def render_saved_turn(turn: dict) -> None:
                 conversation_id=turn.get("conversation_id"),
                 question=turn["question"] if turn.get("conversation_id") else None,
                 history_order=turn.get("history_order", 0),
+                include_recent_context=turn.get("include_recent_context", False),
             )
         elif turn.get("sources"):
             st.info("Sia answered this question using the saved document sources below. Ask a follow-up to continue the discussion.")
@@ -2458,23 +2573,27 @@ if question:
             st.markdown(INTRODUCTION_ANSWER)
             st.session_state.chat_history.append({"question": question, "answer": INTRODUCTION_ANSWER})
         else:
+            flashcard_request = is_flashcard_request(question)
+            quiz_request = is_quiz_request(question)
+            include_recent_context = is_short_follow_up(question)
             previous_turn = st.session_state.chat_history[-1] if st.session_state.chat_history else {}
             if is_short_follow_up(question) and previous_turn.get("sources"):
                 # Short requests like "draw a diagram" should stay on the
                 # prior lesson instead of retrieving an unrelated document.
                 sources = previous_turn["sources"]
             else:
-                sources = retrieve(question, count=12 if is_flashcard_request(question) or is_quiz_request(question) else 6)
-            flashcard_request = is_flashcard_request(question)
-            quiz_request = is_quiz_request(question)
-            # Flashcard and quiz retrieval deliberately gather several chapter
-            # passages, so do not discard them solely because the first
-            # semantic distance is slightly above the normal answer cutoff.
-            relevant_sources = sources and (
-                flashcard_request or quiz_request or sources[0]["distance"] <= 0.65
+                sources = retrieve(question, count=12 if flashcard_request or quiz_request else 6)
+            sources = filter_relevant_sources(
+                sources,
+                study_request=flashcard_request or quiz_request,
+                topic=requested_study_topic(question),
             )
-            if not relevant_sources:
-                external_prompt = build_external_answer_prompt(question)
+            if not sources:
+                external_prompt = (
+                    build_external_quiz_prompt(question)
+                    if quiz_request
+                    else build_external_answer_prompt(question)
+                )
                 st.caption("No relevant local source was found. Sia is checking external information and will label it clearly.")
                 response_key = hashlib.sha256(
                     f"external:{len(st.session_state.chat_history)}:{external_prompt}".encode()
@@ -2482,9 +2601,11 @@ if question:
                 show_puter_answer(
                     external_prompt,
                     response_key,
+                    quiz=quiz_request,
                     conversation_id=st.session_state.chat_session_id,
                     question=question,
                     history_order=len(st.session_state.chat_history),
+                    include_recent_context=include_recent_context,
                 )
                 st.session_state.chat_history.append(
                     {
@@ -2493,6 +2614,7 @@ if question:
                         "response_key": response_key,
                         "conversation_id": st.session_state.chat_session_id,
                         "history_order": len(st.session_state.chat_history),
+                        "include_recent_context": include_recent_context,
                     }
                 )
             else:
@@ -2515,6 +2637,7 @@ if question:
                     conversation_id=st.session_state.chat_session_id,
                     question=question,
                     history_order=len(st.session_state.chat_history),
+                    include_recent_context=include_recent_context,
                 )
                 with st.expander("Sources used"):
                     for index, item in enumerate(sources, start=1):
@@ -2528,6 +2651,7 @@ if question:
                         "response_key": response_key,
                         "conversation_id": st.session_state.chat_session_id,
                         "history_order": len(st.session_state.chat_history),
+                        "include_recent_context": include_recent_context,
                         "flashcards": flashcard_request,
                         "quiz": quiz_request,
                     }
